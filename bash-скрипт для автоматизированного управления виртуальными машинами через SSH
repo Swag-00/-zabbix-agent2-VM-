@@ -1,0 +1,124 @@
+#!/bin/bash
+
+VM_LIST="/Users/admin/Downloads/Чтение_списка_ВМ_из_файла.txt"
+SSH_USER="root"
+SSH_PASSWORDS=("password1" "password2")
+
+FAILED_VMS=()
+
+if [ ! -f "$VM_LIST" ]; then
+    echo "Ошибка: файл $VM_LIST не найден!" >&2
+    exit 1
+fi
+
+try_ssh_connection() {
+    local vm="$1"
+    local cmd="${2:-exit}"
+    
+    for password in "${SSH_PASSWORDS[@]}"; do
+        echo "  Пробуем пароль: ${password//?/*}"
+        if sshpass -p "$password" ssh -n -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$SSH_USER@$vm" "$cmd" 2>/dev/null; then
+            echo "  Успешное подключение!"
+            return 0
+        fi
+    done
+    
+    echo "  ОШИБКА: Не удалось подключиться ни с одним паролем"
+    return 1
+}
+
+execute_on_vm() {
+    local vm="$1"
+    shift
+    local commands=("$@")
+    
+    for cmd in "${commands[@]}"; do
+        echo "  Выполняем: $cmd"
+        if ! try_ssh_connection "$vm" "$cmd"; then
+            echo "  Ошибка при выполнении команды на $vm" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+test_connection() {
+    if ! try_ssh_connection "$1"; then
+        echo "  ОШИБКА: Не удалось подключиться к $1"
+        FAILED_VMS+=("$1 (ошибка подключения)")
+        return 1
+    fi
+    return 0
+}
+
+echo "=== Начало обработки списка ВМ ==="
+total=$(grep -vcE '^$|^#' "$VM_LIST")
+current=0
+
+
+
+while IFS= read -r vm || [[ -n "$vm" ]]; do
+    [[ -z "$vm" || "$vm" == \#* ]] && continue
+    ((current++))
+    
+    echo -e "\n[$current/$total] Обработка ВМ: $vm"
+    CURRENT_VM_FAILED=false
+    
+    # Проверка подключения (только один раз)
+    if ! test_connection "$vm"; then
+        CURRENT_VM_FAILED=true
+        continue
+    fi
+    
+    if ! ping -c 1 -W 1 "$vm" &>/dev/null; then
+        echo "  ВМ недоступна по ping"
+        FAILED_VMS+=("$vm (недоступна по ping)")
+        CURRENT_VM_FAILED=true
+        continue
+    fi
+    
+    # Получаем информацию за одно подключение
+    echo "  Получаем информацию о Zabbix Agent..."
+    zabbix_info=$(try_ssh_connection "$vm" "cat /etc/zabbix/zabbix_agent2.conf 2>/dev/null && test -f /var/run/zabbix/zabbix_agent2.pid && echo PID_EXISTS")
+    
+    # Извлекаем PID-файл из конфига
+    pid_file=$(grep -E '^PidFile=' <<< "$zabbix_info" | cut -d= -f2 | xargs)
+    
+    # Проверяем существование PID-файла
+    if grep -q "PID_EXISTS" <<< "$zabbix_info"; then
+        echo "  PID-файл существует: ${pid_file:-/var/run/zabbix/zabbix_agent2.pid}"
+    else
+        [ -z "$pid_file" ] && pid_file="/var/run/zabbix/zabbix_agent2.pid"
+        echo "  PID-файл отсутствует ($pid_file), создаем..."
+        
+        commands=(
+            "mkdir -p $(dirname "$pid_file")"
+            "touch '$pid_file'"
+            "chown -R zabbix:zabbix $(dirname "$pid_file")"
+            "sed -i 's|^PidFile=.*|PidFile=$pid_file|' /etc/zabbix/zabbix_agent2.conf"
+            "systemctl restart zabbix-agent2"
+        )
+        
+        if ! execute_on_vm "$vm" "${commands[@]}"; then
+            echo "  Ошибка настройки Zabbix на $vm"
+            FAILED_VMS+=("$vm (ошибка настройки Zabbix)")
+            CURRENT_VM_FAILED=true
+        fi
+    fi
+    
+    if ! $CURRENT_VM_FAILED; then
+        echo "  ВМ $vm успешно обработана"
+    fi
+    
+done < <(grep -vE '^$|^#' "$VM_LIST")
+
+
+
+echo -e "\n=== Обработка завершена ==="
+
+if [ ${#FAILED_VMS[@]} -ne 0 ]; then
+    echo -e "\nСписок ВМ с ошибками (${#FAILED_VMS[@]}):"
+    printf "  - %s\n" "${FAILED_VMS[@]}"
+else
+    echo -e "\nВсе ВМ обработаны успешно"
+fi
