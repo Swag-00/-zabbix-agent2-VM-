@@ -1,0 +1,18 @@
+Zabbix Official Repository 
+Wget ссылка на пакет
+Rpm -I пакет который скачанный  
+Ssh -l root 
+Cat /etc/os-release (чтобы понять какой пакет по версии нужен)
+Vim /etc/zabbix/zabbix-agent2.conf
+
+firewall-cmd --list-all
+firewall-cmd --list-all-zones 
+ firewall-cmd --permanent --add-port=10050/tcp
+ firewall-cmd --permanent --add-port=10050/tcp --zone-iternal
+
+firewall-cmd --reload
+
+systemctl enable zabbix-agent2 --now
+systemctl enable firewalld.service --now
+просмотр логов -  cat /var/log/zabbix/zabbix_agent2.log
+
